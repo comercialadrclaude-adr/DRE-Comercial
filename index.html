@@ -11,6 +11,7 @@
 <link rel="icon" type="image/png" sizes="32x32" href="icone-dre-32.png?v=1">
 <link rel="apple-touch-icon" sizes="180x180" href="icone-dre-180.png?v=1">
 <script src="lib/jszip.min.js"></script>
+<script src="pasta-do-painel.js?v=V38"></script>
 <script src="lib/chart.umd.js"></script>
 <script src="lib/jspdf.umd.min.js"></script>
 <script src="lib/jspdf.plugin.autotable.min.js"></script>
@@ -301,13 +302,11 @@ table.arv tr.r-top td{font-weight:800;background:#aecbdd;color:#0d2b45;border-to
         <div class="dropdown"><button id="btnDropAud" type="button">Situações ▾</button>
           <div class="dropdown-content" id="listaAud" style="right:0;left:auto"></div></div>
       </div>
-      <button class="btn" id="btnPasta" type="button">📁 Conectar pasta</button>
-      <button class="btn" id="btnReload" type="button" style="display:none">↻ Atualizar</button>
-      <input type="file" id="fileFallback" webkitdirectory multiple style="display:none">
+      <button class="btn" id="btnReload" type="button" data-pasta-atualizar style="display:none">↻ Atualizar</button>
     </div>
   </div>
   <div id="loadInfo">
-  <div class="fonteStatus" id="fonteStatus">Nenhuma pasta conectada.</div>
+  <div class="fonteStatus" id="fonteStatus">Lê a pasta conectada na Central de links.</div>
   <div class="progWrap" id="progWrap" hidden><div class="prog"><div class="progBar" id="progBar"></div></div><b id="progPct">0%</b><span id="progLabel"></span></div>
   <details class="logBox" id="logBox"><summary>Detalhes da leitura</summary>
     <div class="logTools"><button id="btnCopyLog" type="button">Copiar detalhes</button></div><pre id="logPre">Nenhuma leitura realizada ainda.</pre></details>
@@ -424,7 +423,7 @@ const CONFIG = {
   }
 };
 
-const VERSAO_BOOK = 'V37';                                    // versão exibida ao lado do título — aumentar a cada alteração publicada (V2, V3…)
+const VERSAO_BOOK = 'V38';                                    // versão exibida ao lado do título — aumentar a cada alteração publicada (V2, V3…)
 const VERSAO = VERSAO_BOOK + ' · build 2026.12.30-a';
 /* ---------- progresso e detalhes (log) ---------- */
 const LOG = []; const CTX = { etapa: '', arquivo: '', linha: 0 };
@@ -2159,7 +2158,7 @@ function renderDados() {
    CABEÇALHO, FILTROS GLOBAIS, ABAS
    ===================================================================== */
 function emptyMsg(t) {
-  return `<div class="empty">${t || '<b>Sem dados para o período.</b><br>Conecte a pasta com os arquivos (Comercial, Arrecadação e painéis RF) usando o botão <b>📁 Conectar pasta</b>.'}</div>`;
+  return `<div class="empty">${t || '<b>Sem dados para o período.</b><br>O painel lê a pasta conectada na <b>Central de links</b>, com os arquivos Comercial, Arrecadação e painéis RF.'}</div>`;
 }
 function persist() { try { localStorage.setItem('dreu', JSON.stringify({ sup: S.sup, rf: S.rf, aud: S.aud, audSel: Array.from(S.audSel), mesManual: S.mesManual, mesArquivo: S.mesArquivo, repetido: S.repetido, dreCols: S.dreCols, dreAcum: S.dreAcum })); } catch (e) {} }
 function restore() { try { const o = JSON.parse(localStorage.getItem('dreu') || '{}'); if (o.sup) S.sup = o.sup; if (o.rf) S.rf = o.rf; S.aud = !!o.aud; if (o.audSel) S.audSel = new Set(o.audSel); if (o.mesManual) S.mesManual = o.mesManual; if (o.mesArquivo) S.mesArquivo = o.mesArquivo; if (o.repetido) S.repetido = o.repetido; if (o.dreCols) S.dreCols = o.dreCols; if (o.dreAcum) S.dreAcum = o.dreAcum; } catch (e) {} }
@@ -2204,7 +2203,7 @@ $('#listaAud').onclick = e => e.stopPropagation();
 document.addEventListener('click', closeDropdowns);
 
 /* =====================================================================
-   CONEXÃO COM A PASTA
+   PASTA CONECTADA NA CENTRAL DE LINKS
    ===================================================================== */
 const idb = {
   open() { return new Promise((res, rej) => { const r = indexedDB.open('dreu', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
@@ -2220,25 +2219,17 @@ async function collect(handle, depth = 0) {
   }
   return out;
 }
-async function pickFolder() {
-  if (window.showDirectoryPicker) {
-    try { dirHandle = await window.showDirectoryPicker({ mode: 'read' }); await idb.set('dir', dirHandle); $('#btnReload').style.display = ''; await loadFiles(await collect(dirHandle)); }
-    catch (e) { if (e.name !== 'AbortError') setStatus('Erro ao abrir a pasta: ' + e.message, true); }
-  } else $('#fileFallback').click();
-}
-async function reloadFolder() {
-  if (!dirHandle) return pickFolder();
-  try {
-    if ((await dirHandle.queryPermission({ mode: 'read' })) !== 'granted' && (await dirHandle.requestPermission({ mode: 'read' })) !== 'granted') return setStatus('Permissão de leitura negada.', true);
-    await loadFiles(await collect(dirHandle));
-  } catch (e) { setStatus('Erro ao atualizar: ' + e.message, true); }
-}
+/* a pasta vem da Central de links (pasta-do-painel.js) */
+const faixaPasta = PastaDoPainel.faixa($('main'));
+const pastaCentral = PastaDoPainel.liga({
+  painel: 'dre', reserva: () => idb.get('dir'), estado: faixaPasta.estado,
+  ler: async ({ pasta }) => { dirHandle = pasta; $('#btnReload').style.display = ''; await loadFiles(await collect(pasta)); }
+});
 function setStatus(t, err) { $('#fonteStatus').innerHTML = err ? '<span class="tag bad">Erro</span> ' + esc(t) + ' <span style="opacity:.7">[' + VERSAO + ']</span>' : t; }
 $('#mesManual').onchange = e => { S.mesManual = e.target.value; persist(); if (LAST_FILES) loadFiles(LAST_FILES); };
 $('#btnCopyLog').onclick = async () => { try { await navigator.clipboard.writeText(LOG.join('\n')); $('#btnCopyLog').textContent = 'Copiado ✔'; } catch (e) { const r = document.createRange(); r.selectNodeContents($('#logPre')); getSelection().removeAllRanges(); getSelection().addRange(r); $('#btnCopyLog').textContent = 'Selecionado — use Ctrl+C'; } setTimeout(() => $('#btnCopyLog').textContent = 'Copiar detalhes', 2500); };
-$('#btnPasta').onclick = pickFolder;
-$('#btnReload').onclick = reloadFolder;
-$('#fileFallback').onchange = async e => { const fs = Array.from(e.target.files).filter(f => /\.xlsx$/i.test(f.name) && !f.name.startsWith('~$')); await loadFiles(fs); e.target.value = ''; };
+$('#btnReload').onclick = () => pastaCentral.carregar();
+faixaPasta.botao.onclick = () => pastaCentral.carregar();
 
 /* Identifica o tipo de cada Excel pelo CABEÇALHO da tabela (procura nas primeiras linhas); o nome do arquivo só é usado se o cabeçalho não for reconhecido. */
 const HDR_MAX = 30;
@@ -2335,6 +2326,7 @@ async function loadFilesOnce(files) {
     CTX.arquivo = ''; CTX.linha = 0; setProg(96, 'Montando as telas…'); etapa('Montando as telas'); await tick();
     fullRender();
     if (D.comFiles.some(f => f.status === 'sem_mes')) $('#mesManualBox').style.display = '';
+    PastaDoPainel.mostraData('dre', $('h1'), [...D.comFiles, ...D.arrFiles, ...D.rfFiles].filter(f => f.status !== 'erro' && f.status !== 'sem_mes').map(f => ({ nome: f.name, modificado: f.modified })));
     const nOk = l => l.filter(f => f.status === 'ok').length, partes = [];
     if (D.com) partes.push('Comercial' + (nOk(D.comFiles) > 1 ? ' (' + nOk(D.comFiles) + ' arquivos)' : ''));
     if (D.arr) partes.push('Arrecadação' + (nOk(D.arrFiles) > 1 ? ' (' + nOk(D.arrFiles) + ' arquivos)' : ''));
@@ -2368,14 +2360,8 @@ conferirVersaoPublicada();
   restore(); fullRender();
   $('#verBadge').textContent = VERSAO_BOOK; document.title = 'Book Executivo DRE ' + VERSAO_BOOK + ' | Águas do Rio';
   $('#mesManual').value = S.mesManual || ''; if (S.mesManual) $('#mesManualBox').style.display = '';
-  $('#fonteStatus').innerHTML = 'Nenhuma pasta conectada. <span style="opacity:.7">[' + VERSAO + ']</span>';
-  if (window.showDirectoryPicker) {
-    const h = await idb.get('dir');
-    if (h) {
-      dirHandle = h; $('#btnReload').style.display = '';
-      try { if ((await h.queryPermission({ mode: 'read' })) === 'granted') await loadFiles(await collect(h)); else setStatus('Pasta anterior encontrada — clique em <b>↻ Atualizar</b> para reconectar.'); } catch (e) {}
-    }
-  }
+  $('#fonteStatus').innerHTML = 'Lê a pasta conectada na Central de links. <span style="opacity:.7">[' + VERSAO + ']</span>';
+  pastaCentral.iniciar();
 })();
 </script>
 </body>
