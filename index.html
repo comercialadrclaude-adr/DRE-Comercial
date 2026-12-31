@@ -11,7 +11,8 @@
 <link rel="icon" type="image/png" sizes="32x32" href="icone-dre-32.png?v=1">
 <link rel="apple-touch-icon" sizes="180x180" href="icone-dre-180.png?v=1">
 <script src="lib/jszip.min.js"></script>
-<script src="pasta-do-painel.js?v=V38"></script>
+<script src="pasta-do-painel.js?v=V39"></script>
+<script src="leitor-planilha.js?v=V39"></script>
 <script src="lib/chart.umd.js"></script>
 <script src="lib/jspdf.umd.min.js"></script>
 <script src="lib/jspdf.plugin.autotable.min.js"></script>
@@ -423,8 +424,8 @@ const CONFIG = {
   }
 };
 
-const VERSAO_BOOK = 'V38';                                    // versão exibida ao lado do título — aumentar a cada alteração publicada (V2, V3…)
-const VERSAO = VERSAO_BOOK + ' · build 2026.12.30-a';
+const VERSAO_BOOK = 'V39';                                    // versão exibida ao lado do título — aumentar a cada alteração publicada (V2, V3…)
+const VERSAO = VERSAO_BOOK + ' · build 2026.12.31-a';
 /* ---------- progresso e detalhes (log) ---------- */
 const LOG = []; const CTX = { etapa: '', arquivo: '', linha: 0 };
 function log(msg, nivel) {
@@ -490,114 +491,23 @@ Object.keys(CONFIG.supCidades).forEach(sup => CONFIG.supCidades[sup].forEach(c =
 }));
 
 /* =====================================================================
-   LEITOR DE XLSX (streaming, leve em memória) — usa JSZip
+   LEITURA DAS PLANILHAS — leitor em leitor-planilha.js
    ===================================================================== */
-function decodeEnt(s) {
-  return s.indexOf('&') < 0 ? s : s.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (m, e) => {
-    if (e === 'amp') return '&'; if (e === 'lt') return '<'; if (e === 'gt') return '>';
-    if (e === 'quot') return '"'; if (e === 'apos') return "'";
-    return String.fromCodePoint(e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10));
-  });
-}
-function colIdx(letters) { let n = 0; for (let i = 0; i < letters.length; i++) n = n * 26 + letters.charCodeAt(i) - 64; return n - 1; }
-
-/* abas de um Excel, na ordem do arquivo: [{ nome, path }] */
-async function abasXlsx(file) {
-  const zip = await JSZip.loadAsync(file);
-  const wb = zip.file('xl/workbook.xml'), rl = zip.file('xl/_rels/workbook.xml.rels');
-  const fallback = () => Object.keys(zip.files).filter(n => /^xl\/worksheets\/[^/]+\.xml$/.test(n)).sort().map(p => ({ nome: p.replace(/^.*\/|\.xml$/g, ''), path: p }));
-  if (!wb || !rl) return fallback();
-  const rels = {}, rx = await rl.async('string'); let m;
-  const reR = /<Relationship\b[^>]*>/g; while ((m = reR.exec(rx))) { const id = /Id="([^"]+)"/.exec(m[0]), t = /Target="([^"]+)"/.exec(m[0]); if (id && t) rels[id[1]] = t[1]; }
-  const out = [], wx = await wb.async('string'), reS = /<sheet\b[^>]*>/g;
-  while ((m = reS.exec(wx))) {
-    const nm = /name="([^"]*)"/.exec(m[0]), id = /r:id="([^"]+)"/.exec(m[0]); if (!nm || !id || !rels[id[1]]) continue;
-    let t = rels[id[1]].replace(/^\//, ''); if (!t.startsWith('xl/')) t = 'xl/' + t;
-    if (zip.file(t)) out.push({ nome: decodeEnt(nm[1]), path: t });
-  }
-  return out.length ? out : fallback();
-}
+const LIVROS = new Map();                                        // arquivos já abertos nesta carga: cada um é aberto uma vez só
+const livro = file => { const f = file._file || file; if (!LIVROS.has(f)) LIVROS.set(f, LeitorPlanilha.abre(f)); return LIVROS.get(f); };
 async function readXlsx(file, onRow, opts = {}) {
-  etapa('Abrindo o arquivo compactado (zip) — ' + (file.size / 1048576).toFixed(1) + ' MB', file.name); CTX.linha = 0;
-  const zip = await JSZip.loadAsync(file._file || file);
-  let shared = [];
-  const sst = zip.file('xl/sharedStrings.xml');
-  if (sst) {
-    etapa('Lendo textos compartilhados (sharedStrings)');
-    const x = await sst.async('string');
-    const re = /<si>([\s\S]*?)<\/si>|<si\/>/g; let m;
-    while ((m = re.exec(x))) {
-      let t = '';
-      if (m[1]) {
-        const body = m[1].replace(/<rPh[\s\S]*?<\/rPh>/g, '');
-        const tr = /<t[^>]*>([\s\S]*?)<\/t>/g; let k;
-        while ((k = tr.exec(body))) t += k[1];
-      }
-      shared.push(decodeEnt(t));
-    }
+  etapa('Abrindo o arquivo — ' + (file.size / 1048576).toFixed(1) + ' MB', file.name); CTX.linha = 0;
+  const x = await livro(file);
+  let aba = file._sheet || 'xl/worksheets/sheet1.xml';
+  if (!x.zip.has(aba)) {
+    aba = [...x.zip.keys()].filter(n => /^xl\/worksheets\/[^/]+\.xml$/.test(n)).sort()[0];
+    if (!aba) throw new Error('Planilha não encontrada em ' + file.name);
   }
-  let sheetName = file._sheet || 'xl/worksheets/sheet1.xml';
-  if (!zip.file(sheetName)) {
-    const names = Object.keys(zip.files).filter(n => /^xl\/worksheets\/[^/]+\.xml$/.test(n)).sort();
-    if (!names.length) throw new Error('Planilha não encontrada em ' + file.name);
-    sheetName = names[0];
-  }
-  etapa('Descompactando a planilha em blocos e lendo as linhas');
-  // A planilha é descompactada e processada em blocos: o XML completo nunca fica em memória
-  // (arquivos grandes passam do limite de texto do navegador — "Invalid string length").
-  const cellRe = /<c r="([A-Z]+)\d+"([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
-  let count = 0, stopped = false, lastPct = 0;
-  const parseRow = body => {
-    if (body.indexOf('<v>') < 0 && body.indexOf('<is>') < 0) return true;     // linha só com formatação
-    const row = []; cellRe.lastIndex = 0; let m;
-    while ((m = cellRe.exec(body))) {
-      const inner = m[3]; if (!inner) continue;
-      let v = null; const tm = /t="(\w+)"/.exec(m[2]); const t = tm ? tm[1] : 'n';
-      if (t === 'inlineStr') { const im = /<t[^>]*>([\s\S]*?)<\/t>/.exec(inner); v = im ? decodeEnt(im[1]) : null; }
-      else { const vm = /<v>([\s\S]*?)<\/v>/.exec(inner); if (!vm) continue; const raw = vm[1];
-        if (t === 's') v = shared[+raw]; else if (t === 'str' || t === 'e') v = decodeEnt(raw);
-        else if (t === 'b') v = raw === '1'; else { v = Number(raw); if (Number.isNaN(v)) v = raw; } }
-      row[colIdx(m[1])] = v;
-    }
-    count++; CTX.linha = count;
-    if (onRow(row, count) === false) { stopped = true; return false; }
-    if (count % 15000 === 0) { progArquivo(lastPct, count); if (opts.progress) opts.progress(count); }
-    return true;
-  };
-  // consome as linhas completas de buf; devolve o resto (linha ainda incompleta)
-  const drain = buf => {
-    let pos = 0;
-    while (!stopped) {
-      const a = buf.indexOf('<row ', pos); if (a < 0) { pos = Math.max(pos, buf.length - 5); break; }
-      const b = buf.indexOf('>', a); if (b < 0) { pos = a; break; }
-      if (buf.charCodeAt(b - 1) === 47) { pos = b + 1; continue; }              // <row .../> vazio
-      const c = buf.indexOf('</row>', b); if (c < 0) { pos = a; break; }
-      pos = c + 6;
-      if (parseRow(buf.substring(b + 1, c)) === false) break;
-    }
-    return buf.slice(pos);
-  };
-  await new Promise((resolve, reject) => {
-    const dec = new TextDecoder('utf-8'), parts = []; let size = 0, rest = '';
-    const helper = zip.file(sheetName).internalStream('uint8array');
-    const flush = last => {
-      if (!parts.length && !last) return;
-      let txt = rest + parts.map(u => dec.decode(u, { stream: true })).join(''); parts.length = 0; size = 0;
-      if (last) txt += dec.decode();
-      rest = drain(txt);
-    };
-    helper.on('data', (chunk, meta) => {
-      if (stopped) return; if (meta && typeof meta.percent === 'number') lastPct = meta.percent;
-      parts.push(chunk); size += chunk.length;
-      if (size >= (1 << 22)) { try { flush(false); } catch (e) { stopped = true; helper.pause(); reject(e); } }
-      if (stopped) { helper.pause(); resolve(); }
-    });
-    helper.on('error', reject);
-    helper.on('end', () => { try { if (!stopped) flush(true); progArquivo(100, count); resolve(); } catch (e) { reject(e); } });
-    helper.resume();
-  });
-  return count;
+  etapa('Lendo as linhas da planilha');
+  const n = await LeitorPlanilha.linhas(x, aba, (r, i, ctl) => { CTX.linha = i; return onRow(r, i, ctl); }, (i, pct) => { progArquivo(pct, i); if (opts.progress) opts.progress(i); });
+  progArquivo(100, n); return n;
 }
+const GUARDA = LeitorPlanilha.guarda('dre_leituras');            // leituras guardadas; a chave leva a versão do painel, então uma versão nova relê tudo uma vez
 
 /* ---------- datas ---------- */
 function serialToYm(n) { const d = new Date(Date.UTC(1899, 11, 30) + Math.round(n) * 86400000); return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0'); }
@@ -662,7 +572,7 @@ async function ingestComercial(file) {
   const mesFixo = S.mesArquivo[file.name] || S.mesManual || '';
   const diag = { file: file.name, linhas: 0, usadas: 0, descTotal: 0, descClasse0: 0, descCidade: 0, descMes: 0, classes: new Map(), naoMapeadas: new Set(), cidadesSemSup: new Set(), cidadesVistas: new Set(), linhasMes: new Map(), meses: new Set(), somaBruto: 0, somaCanc: 0, somaLiq: 0, somaIndTotCol: 0 };
   const msg = $('#fonteStatus');
-  await readXlsx(file, (r, n) => {
+  await readXlsx(file, (r, n, ctl) => {
     if (!col) {
       const hs = r.map(hnorm); if (!hs.includes('dsc_classe') && n < HDR_MAX) return true;    // pula linhas antes do cabeçalho
       etapa('Validando as colunas do cabeçalho (Comercial)'); col = {}; r.forEach((h, i) => { if (h != null) col[hnorm(h)] = i; });
@@ -673,6 +583,7 @@ async function ingestComercial(file) {
       if (mesCol) log('  coluna de mês usada: ' + r[col[mesCol]]);
       else if (mesFixo) { diag.mesManual = mesFixo; log('  sem coluna de mês no arquivo — usando o mês informado manualmente: ' + mesFixo, 'aviso'); }
       else { semMes = true; log('  sem coluna de mês (Referência / AnoMês) — arquivo pendente: informe o mês na aba Dados › Varredura', 'aviso'); return false; }
+      ctl.so([mesCol, 'cidade', 'dsc_classe', 'isgrandtotalrowtotal', 'macrocluster_curva_cliente', 'baseinativacao_situacao_final', ...MEAS].map(k => col[k]));   // as outras colunas não são lidas
       return true;
     }
     diag.linhas++;
@@ -776,12 +687,13 @@ function montarComercial() {
 async function ingestArrec(file) {
   let col = null; const map = new Map();
   const diag = { file: file.name, linhas: 0, usadas: 0, descTotal: 0, descCidade: 0, descMes: 0, classif: new Set(), semSup: new Set(), somaArrec: 0, linhasMes: new Map(), meses: new Set(), pulos: 0 };
-  await readXlsx(file, (r) => {
+  await readXlsx(file, (r, n, ctl) => {
     if (!col) {
       const hs = r.map(hnorm); if (!(hs.includes('arrecadacao_acumulada') && hs.includes('cidade')) && diag.pulos++ < HDR_MAX) return true;   // pula linhas antes do cabeçalho
       col = {}; r.forEach((h, i) => { if (h != null) col[hnorm(h)] = i; });
       const falta = ['cidade', 'mes_ano', 'arrecadacao_acumulada'].filter(c => !(c in col));
       if (falta.length) throw new Error('Arrecadação: colunas ausentes -> ' + falta.join(', '));
+      ctl.so(['isgrandtotalrowtotal', 'cidade', 'mes_ano', 'classificacao', 'arrecadacao_acumulada', 'qtd_clientes_pagantes_acumulado', 'qtd_clientes_pagas_mes_anterior'].map(k => col[k]));
       return true;
     }
     diag.linhas++;
@@ -2212,12 +2124,12 @@ const idb = {
 };
 let dirHandle = null;
 async function collect(handle, depth = 0) {
-  const out = [];
+  const out = [];                                                // os arquivos são consultados juntos; a ordem é a da pasta
   for await (const [name, h] of handle.entries()) {
-    if (h.kind === 'file' && /\.xlsx$/i.test(name) && !name.startsWith('~$')) out.push(await h.getFile());
-    else if (h.kind === 'directory' && depth < 5) out.push(...await collect(h, depth + 1));
+    if (h.kind === 'file' && /\.xlsx$/i.test(name) && !name.startsWith('~$')) out.push(h.getFile());
+    else if (h.kind === 'directory' && depth < 5) out.push(collect(h, depth + 1));
   }
-  return out;
+  return (await Promise.all(out)).flat();
 }
 /* a pasta vem da Central de links (pasta-do-painel.js) */
 const faixaPasta = PastaDoPainel.faixa($('main'));
@@ -2242,8 +2154,10 @@ function tipoPorCabecalho(r) {
 }
 /* devolve as fontes reconhecidas do arquivo: uma por aba cujo cabeçalho foi reconhecido */
 async function classify(file) {
-  let abas = [];
-  try { abas = await abasXlsx(file); } catch (e) { log('  não foi possível abrir o arquivo: ' + e.message, 'aviso'); }
+  const k = GUARDA.chave(VERSAO_BOOK, file, 'tipo'), antes = await GUARDA.le(k);
+  if (antes) { log('  mesmo arquivo da leitura anterior'); return fontesDe(file, antes.achadas, antes.nAbas); }
+  let abas = [], falhou = false;
+  try { abas = (await livro(file)).abas; } catch (e) { log('  não foi possível abrir o arquivo: ' + e.message, 'aviso'); }
   const achadas = [];
   for (const aba of abas) {
     let tipo = null, linhaHdr = 0, n = 0, cabec = '';
@@ -2253,7 +2167,7 @@ async function classify(file) {
         if (t) { tipo = t; linhaHdr = n; cabec = r.filter(h => h != null).slice(0, 8).join(' | '); return false; }
         return n < HDR_MAX;
       });
-    } catch (e) { log('  aba "' + aba.nome + '": não foi possível ler o cabeçalho — ' + e.message, 'aviso'); }
+    } catch (e) { log('  aba "' + aba.nome + '": não foi possível ler o cabeçalho — ' + e.message, 'aviso'); falhou = true; }
     if (tipo) { achadas.push({ tipo, aba }); log('  aba "' + aba.nome + '": cabeçalho na linha ' + linhaHdr + ' → ' + NOME_TIPO[tipo] + ' (' + cabec + ')'); }
     else if (abas.length > 1) log('  aba "' + aba.nome + '": cabeçalho não reconhecido — ignorada');
   }
@@ -2262,8 +2176,12 @@ async function classify(file) {
     if (/comercial/i.test(nm)) t = 'com'; else if (/arrec/i.test(nm)) t = 'arr'; else if (/RF\s*0?\d\s*T\s*\d{2}/i.test(nm) || /painel/i.test(nm)) t = 'rf';
     if (t) { log('  cabeçalho não reconhecido — tipo deduzido pelo nome: ' + NOME_TIPO[t], 'aviso'); achadas.push({ tipo: t, aba: abas[0] || null }); }
   }
+  if (abas.length && !falhou) await GUARDA.grava(k, { achadas, nAbas: abas.length });
+  return fontesDe(file, achadas, abas.length);
+}
+function fontesDe(file, achadas, nAbas) {
   const varias = achadas.length > 1;
-  return achadas.map(({ tipo, aba }) => ({ tipo, fonte: !aba || !varias && abas.length <= 1 ? file
+  return achadas.map(({ tipo, aba }) => ({ tipo, fonte: !aba || !varias && nAbas <= 1 ? file
     : { _file: file, _sheet: aba.path, name: file.name + (varias ? ' › ' + aba.nome : ''), size: varias ? Math.round(file.size / achadas.length) : file.size, lastModified: file.lastModified } }));
 }
 const NOME_TIPO = { com: 'Comercial', arr: 'Arrecadação', rf: 'Orçado (RF)' };
@@ -2307,9 +2225,10 @@ async function loadFilesOnce(files) {
           await ingestPainel(f); const l = rfLabel(f.name); D.rfFiles.push({ name: f.name, size: f.size, modified: f.lastModified, label: l, status: 'usado', meses: Array.from(D.diag['rf_' + l].meses || []).sort() });
           log('  ✔ concluído: ' + f.name + ' — orçado ' + l + ', ' + D.rf[l].meses.length + ' meses com valor (superintendências: ' + Array.from(D.rf[l].bySup.keys()).join(', ') + ')');
         } else {
-          const k = cacheKey(tipo, f); let r = RESCACHE.get(k);
+          const k = cacheKey(tipo, f), kg = VERSAO_BOOK + '|' + k; let r = RESCACHE.get(k) || await GUARDA.le(kg);
+          if (r) { RESCACHE.set(k, r); GUARDA.usa(kg); }
           if (r) log('  ↺ ' + f.name + ': usando a leitura já feita (arquivo não mudou)');
-          else { r = tipo === 'com' ? await ingestComercial(f) : await ingestArrec(f); if (r.status === 'ok') RESCACHE.set(k, r); }
+          else { r = tipo === 'com' ? await ingestComercial(f) : await ingestArrec(f); if (r.status === 'ok') { RESCACHE.set(k, r); await GUARDA.grava(kg, r); } }
           (tipo === 'com' ? D.comFiles : D.arrFiles).push(r);
           if (r.status === 'sem_mes') D.problemas.push({ name: f.name, msg: 'sem coluna de mês' });
           else log('  ✔ concluído: ' + f.name + ' — ' + r.diag.usadas.toLocaleString('pt-BR') + ' linhas aproveitadas de ' + r.diag.linhas.toLocaleString('pt-BR') + ' · ' + r.meses.size + ' mês(es)');
@@ -2320,7 +2239,9 @@ async function loadFilesOnce(files) {
         if (tipo === 'com') D.comFiles.push(vazio); else if (tipo === 'arr') D.arrFiles.push(vazio); else D.rfFiles.push({ name: f.name, size: f.size, modified: f.lastModified, label: rfLabel(f.name), status: 'erro', erro: e.message, meses: [] });
       }
       PG.base += f.size;
+      const arq = f._file || f; if (!fila.slice(fila.findIndex(x => x[1] === f) + 1).some(x => (x[1]._file || x[1]) === arq)) LIVROS.delete(arq);   // libera a memória
     }
+    LIVROS.clear(); GUARDA.limpa();
     etapa('Combinando os arquivos de cada tipo'); montarComercial(); montarArrec();
     S.ym = null; S.hist._init = null; S.hist.i0 = 0; S.hist.i1 = 0; S.hist.cidades = null; S.hist.curvas = null;   // recalcula o mês padrão (último com realizado)
     CTX.arquivo = ''; CTX.linha = 0; setProg(96, 'Montando as telas…'); etapa('Montando as telas'); await tick();
